@@ -6,6 +6,18 @@ import (
 	"github.com/sagernet/quic-go/internal/protocol"
 )
 
+type packetBufferPool struct {
+	pool sync.Pool
+	size int
+}
+
+func (p *packetBufferPool) Get() *PacketBuffer {
+	buf := p.pool.Get().(*PacketBuffer)
+	buf.refCount = 1
+	buf.Data = buf.Data[:0]
+	return buf
+}
+
 type PacketBuffer struct {
 	Data []byte
 
@@ -13,6 +25,7 @@ type PacketBuffer struct {
 	// It doesn't support concurrent use.
 	// It is > 1 when used for coalesced packet.
 	refCount int
+	pool     *packetBufferPool
 }
 
 // Split increases the refCount.
@@ -55,38 +68,60 @@ func (b *PacketBuffer) Len() protocol.ByteCount { return protocol.ByteCount(len(
 func (b *PacketBuffer) Cap() protocol.ByteCount { return protocol.ByteCount(cap(b.Data)) }
 
 func (b *PacketBuffer) putBack() {
-	if cap(b.Data) == protocol.MaxReceivePacketSize {
-		bufferPool.Put(b)
-		return
+	if b.pool == nil || cap(b.Data) != b.pool.size {
+		panic("putPacketBuffer called with packet of wrong size!")
 	}
-	if cap(b.Data) == protocol.MaxLargePacketBufferSize {
-		largeBufferPool.Put(b)
-		return
-	}
-	panic("putPacketBuffer called with packet of wrong size!")
+	b.pool.pool.Put(b)
 }
 
-var bufferPool, largeBufferPool sync.Pool
+var (
+	bufferPool       packetBufferPool
+	largeBufferPool  packetBufferPool
+	sizedBufferPools sync.Map
+)
 
 func GetPacketBuffer() *PacketBuffer {
-	buf := bufferPool.Get().(*PacketBuffer)
-	buf.refCount = 1
-	buf.Data = buf.Data[:0]
-	return buf
+	return bufferPool.Get()
 }
 
 func GetLargePacketBuffer() *PacketBuffer {
-	buf := largeBufferPool.Get().(*PacketBuffer)
-	buf.refCount = 1
-	buf.Data = buf.Data[:0]
-	return buf
+	return largeBufferPool.Get()
+}
+
+func getPacketBufferPool(size int) *packetBufferPool {
+	if size <= protocol.MaxReceivePacketSize {
+		return &bufferPool
+	}
+	if size == protocol.MaxLargePacketBufferSize {
+		return &largeBufferPool
+	}
+	if p, ok := sizedBufferPools.Load(size); ok {
+		return p.(*packetBufferPool)
+	}
+	p := &packetBufferPool{size: size}
+	p.pool.New = func() any {
+		return &PacketBuffer{
+			Data: make([]byte, 0, size),
+			pool: p,
+		}
+	}
+	actual, _ := sizedBufferPools.LoadOrStore(size, p)
+	return actual.(*packetBufferPool)
 }
 
 func init() {
-	bufferPool.New = func() any {
-		return &PacketBuffer{Data: make([]byte, 0, protocol.MaxReceivePacketSize)}
+	bufferPool.size = protocol.MaxReceivePacketSize
+	bufferPool.pool.New = func() any {
+		return &PacketBuffer{
+			Data: make([]byte, 0, protocol.MaxReceivePacketSize),
+			pool: &bufferPool,
+		}
 	}
-	largeBufferPool.New = func() any {
-		return &PacketBuffer{Data: make([]byte, 0, protocol.MaxLargePacketBufferSize)}
+	largeBufferPool.size = protocol.MaxLargePacketBufferSize
+	largeBufferPool.pool.New = func() any {
+		return &PacketBuffer{
+			Data: make([]byte, 0, protocol.MaxLargePacketBufferSize),
+			pool: &largeBufferPool,
+		}
 	}
 }

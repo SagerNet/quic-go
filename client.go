@@ -7,7 +7,6 @@ import (
 	"net"
 
 	"github.com/sagernet/quic-go/internal/protocol"
-	"github.com/sagernet/quic-go/internal/udp"
 )
 
 // make it possible to mock connection ID for initial generation in the tests
@@ -103,7 +102,7 @@ func Dial(ctx context.Context, c net.PacketConn, addr net.Addr, tlsConf *tls.Con
 // conn, and every optimization enabled for a syscall.Conn-capable net.PacketConn is enabled
 // here as well, driven by the file descriptor alone.
 func DialConn(ctx context.Context, c net.Conn, tlsConf *tls.Config, conf *Config) (*Conn, error) {
-	dl, err := setupTransportConn(c, tlsConf, conf)
+	dl, err := setupTransport(WrapConnected(c), tlsConf, conf, false)
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +117,7 @@ func DialConn(ctx context.Context, c net.Conn, tlsConf *tls.Config, conf *Config
 // DialEarlyConn establishes a new 0-RTT QUIC connection to a server over a connected
 // packet-oriented net.Conn. See [DialConn] for more details.
 func DialEarlyConn(ctx context.Context, c net.Conn, tlsConf *tls.Config, conf *Config) (*Conn, error) {
-	dl, err := setupTransportConn(c, tlsConf, conf)
+	dl, err := setupTransport(WrapConnected(c), tlsConf, conf, false)
 	if err != nil {
 		return nil, err
 	}
@@ -128,24 +127,6 @@ func DialEarlyConn(ctx context.Context, c net.Conn, tlsConf *tls.Config, conf *C
 		return nil, err
 	}
 	return conn, nil
-}
-
-func setupTransportConn(c net.Conn, tlsConf *tls.Config, conf *Config) (*Transport, error) {
-	if tlsConf == nil {
-		return nil, errors.New("quic: tls.Config not set")
-	}
-	conn, err := udp.WrapConnected(c)
-	if err != nil {
-		return nil, err
-	}
-	tr := &Transport{
-		Conn:        conn.(net.PacketConn),
-		isSingleUse: true,
-	}
-	if conf != nil && conf.ChromeParrot {
-		tr.ConnectionIDGenerator = ZeroLengthConnectionIDGenerator{}
-	}
-	return tr, nil
 }
 
 func setupTransport(c net.PacketConn, tlsConf *tls.Config, conf *Config, createdPacketConn bool) (*Transport, error) {

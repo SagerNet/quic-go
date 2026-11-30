@@ -322,7 +322,7 @@ var newConnection = func(
 	s.rttStats.SetInitialRTT(rtt)
 	s.sentPacketHandler = ackhandler.NewSentPacketHandler(
 		0,
-		s.config.initialPacketSize(),
+		s.initialPacketSize(),
 		s.rttStats,
 		&s.connStats,
 		clientAddressValidated,
@@ -333,7 +333,7 @@ var newConnection = func(
 		s.qlogger,
 		s.logger,
 	)
-	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
+	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.initialPacketSize())))
 	statelessResetToken := statelessResetter.GetStatelessResetToken(srcConnID)
 	params := &wire.TransportParameters{
 		InitialMaxStreamDataBidiLocal:   protocol.ByteCount(s.config.InitialStreamReceiveWindow),
@@ -463,7 +463,7 @@ var newClientConnection = func(
 	}
 	s.sentPacketHandler = ackhandler.NewSentPacketHandler(
 		initialPacketNumber,
-		s.config.initialPacketSize(),
+		s.initialPacketSize(),
 		s.rttStats,
 		&s.connStats,
 		false, // has no effect
@@ -474,7 +474,7 @@ var newClientConnection = func(
 		s.qlogger,
 		s.logger,
 	)
-	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
+	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.initialPacketSize())))
 	params := &wire.TransportParameters{
 		InitialMaxStreamDataBidiRemote: protocol.ByteCount(s.config.InitialStreamReceiveWindow),
 		InitialMaxStreamDataBidiLocal:  protocol.ByteCount(s.config.InitialStreamReceiveWindow),
@@ -957,11 +957,11 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 		}
 	}
 
-	initialPacketSize := protocol.ByteCount(cmp.Or(c.config.InitialPacketSize, protocol.MinInitialPacketSize))
+	c.conn = newSendConn(tr.conn, c.conn.RemoteAddr(), udp.PacketInfo{}, utils.DefaultLogger) // TODO: find a better way
+	initialPacketSize := min(protocol.ByteCount(cmp.Or(c.config.InitialPacketSize, protocol.MinInitialPacketSize)), c.maxPacketBufferSize())
 	c.sentPacketHandler.MigratedPath(now, initialPacketSize)
 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
 	c.mtuDiscoverer.Reset(initialPacketSize, c.maxMTU())
-	c.conn = newSendConn(tr.conn, c.conn.RemoteAddr(), udp.PacketInfo{}, utils.DefaultLogger) // TODO: find a better way
 	if !c.config.DisablePathMTUDiscovery && c.conn.capabilities().DF {
 		c.mtuDiscoverer.Start(now)
 	}
@@ -1375,7 +1375,7 @@ func (c *Conn) handleShortHeaderPacket(
 		return true, err
 	}
 	c.queueControlFrame(&wire.NewTokenFrame{Token: token})
-	initialPacketSize := protocol.ByteCount(cmp.Or(c.config.InitialPacketSize, protocol.MinInitialPacketSize))
+	initialPacketSize := min(protocol.ByteCount(cmp.Or(c.config.InitialPacketSize, protocol.MinInitialPacketSize)), c.maxPacketBufferSize())
 	c.sentPacketHandler.MigratedPath(p.rcvTime, initialPacketSize)
 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
 	c.mtuDiscoverer.Reset(initialPacketSize, c.maxMTU())
@@ -2231,7 +2231,7 @@ func (c *Conn) handlePathChallengeFrame(f *wire.PathChallengeFrame, path pathID,
 	}
 	c.logShortHeaderPacketWithDatagramPayloadChecksum(probe, protocol.ECNNon, buf.Len(), false, 0, strconv.FormatInt(int64(path), 10))
 	c.registerPackedShortHeaderPacket(probe, protocol.ECNNon, now)
-	tr.WriteTo(buf.Data, c.conn.RemoteAddr())
+	tr.conn.WritePacket(buf.Data, c.conn.RemoteAddr(), nil, 0, protocol.ECNUnsupported)
 	return nil
 }
 
@@ -2613,12 +2613,21 @@ func (c *Conn) applyTransportParameters() {
 	}
 }
 
+func (c *Conn) maxPacketBufferSize() protocol.ByteCount {
+	return max(protocol.MinInitialPacketSize, protocol.MaxPacketBufferSize-c.conn.capabilities().PacketOverhead)
+}
+
+func (c *Conn) initialPacketSize() protocol.ByteCount {
+	return min(c.config.initialPacketSize(), c.maxPacketBufferSize())
+}
+
 func (c *Conn) maxMTU() protocol.ByteCount {
+	maxSize := c.maxPacketBufferSize()
 	p := c.peerParams.Load()
 	if p == nil || p.MaxUDPPayloadSize <= 0 {
-		return protocol.MaxPacketBufferSize
+		return maxSize
 	}
-	return min(protocol.MaxPacketBufferSize, p.MaxUDPPayloadSize)
+	return min(maxSize, p.MaxUDPPayloadSize)
 }
 
 func (c *Conn) triggerSending(now monotime.Time) error {
@@ -2674,7 +2683,7 @@ func (c *Conn) sendPackets(now monotime.Time) error {
 				h, _ := c.connIDGenerator.Handler((*packetHandlerMap)(tr))
 				c.logShortHeaderPacketWithDatagramPayloadChecksum(probe, protocol.ECNNon, buf.Len(), false, 0, strconv.FormatInt(int64(h.id), 10))
 				c.registerPackedShortHeaderPacket(probe, protocol.ECNNon, now)
-				tr.WriteTo(buf.Data, c.conn.RemoteAddr())
+				tr.conn.WritePacket(buf.Data, c.conn.RemoteAddr(), nil, 0, protocol.ECNUnsupported)
 				// There's (likely) more data to send. Loop around again.
 				c.scheduleSending()
 				return nil
@@ -3024,7 +3033,7 @@ func (c *Conn) sendPackedCoalescedPacket(packet *coalescedPacket, ecn protocol.E
 			return err
 		}
 	}
-	initialPacketSize := c.config.initialPacketSize()
+	initialPacketSize := c.initialPacketSize()
 	if packetSize >= initialPacketSize {
 		if err != nil {
 			initialPacketSize = protocol.MinInitialPacketSize
@@ -3063,7 +3072,7 @@ func (c *Conn) maxPacketSize() protocol.ByteCount {
 		return protocol.MinInitialPacketSize
 	}
 	if c.mtuDiscoverer == nil {
-		return c.config.initialPacketSize()
+		return c.initialPacketSize()
 	}
 	return c.mtuDiscoverer.CurrentSize()
 }
@@ -3381,7 +3390,7 @@ func (c *Conn) SetCongestionControl(cc congestion.CongestionControl) {
 // MTU discovery reports a size between the two, which the connection sees as an
 // increase but the controller sees as a decrease.
 func (c *Conn) InitialPacketSize() congestion.ByteCount {
-	return congestion.ByteCount(c.config.initialPacketSize())
+	return congestion.ByteCount(c.initialPacketSize())
 }
 
 // SetRemoteAddr Replace the current remote addr with a new one

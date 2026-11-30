@@ -63,6 +63,13 @@ type OOBCapablePacketConn = udp.OOBCapablePacketConn
 // onWrite with the number of bytes sent by every write.
 type IOActivityConn = udp.IOActivityConn
 
+type PacketInfo = udp.PacketInfo
+
+// WrapConnected adapts a connected packet-oriented [net.Conn] for [Transport.Conn].
+func WrapConnected(c net.Conn) net.PacketConn {
+	return udp.WrapConnected(c)
+}
+
 // SetDesiredBufferSizes is expected to be called by the owner of a socket that a conn passed to
 // the Transport hides by not implementing syscall.Conn.
 func SetDesiredBufferSizes(c syscall.RawConn) {
@@ -158,13 +165,13 @@ type Transport struct {
 	// The [qlogwriter.Recorder] is closed when the transport is closed.
 	Tracer qlogwriter.Recorder
 
-	// PacketCodec transforms every packet sent and every datagram received on Conn.
+	// PacketCodec transforms every QUIC packet sent and every datagram received on Conn.
 	// Setting it disables GSO.
 	PacketCodec PacketCodec
 
 	// PacketInterceptor is called with every datagram received on Conn, before PacketCodec.
 	// Returning true consumes the datagram. b is only valid during the call.
-	PacketInterceptor func(b []byte, addr net.Addr) bool
+	PacketInterceptor func(b []byte, addr net.Addr, info PacketInfo) bool
 
 	mutex       sync.Mutex
 	handlers    map[protocol.ConnectionID]packetHandler
@@ -182,7 +189,8 @@ type Transport struct {
 
 	server *baseServer
 
-	conn udp.Conn
+	rawConn udp.Conn
+	conn    udp.Conn
 
 	closeQueue          chan closePacket
 	statelessResetQueue chan receivedPacket
@@ -445,16 +453,27 @@ func (t *Transport) doDial(
 
 func (t *Transport) init(allowZeroLengthConnIDs bool) error {
 	t.initOnce.Do(func() {
-		conn, err := udp.Wrap(t.Conn, t.PacketCodec == nil)
+		enableDF := true
+		maxReceivePacketSize := protocol.MaxReceivePacketSize
+		if t.PacketCodec != nil {
+			enableDF = t.PacketCodec.OneToOne()
+			maxReceivePacketSize = max(
+				protocol.MaxReceivePacketSize+max(0, t.PacketCodec.Overhead()),
+				t.PacketCodec.MaxDatagramSize(),
+			)
+		}
+		rawConn, err := udp.Wrap(t.Conn, enableDF, maxReceivePacketSize)
 		if err != nil {
 			t.initErr = err
 			return
 		}
+		conn := rawConn
 		if t.PacketCodec != nil || t.PacketInterceptor != nil {
-			conn = &codecConn{Conn: conn, codec: t.PacketCodec, interceptor: t.PacketInterceptor}
+			conn = &codecConn{Conn: rawConn, codec: t.PacketCodec, interceptor: t.PacketInterceptor}
 		}
 
 		t.logger = utils.DefaultLogger // TODO: make this configurable
+		t.rawConn = rawConn
 		t.conn = conn
 		t.handlers = make(map[protocol.ConnectionID]packetHandler)
 		t.resetTokens = make(map[protocol.StatelessResetToken]packetHandler)
@@ -497,12 +516,21 @@ func (t *Transport) init(allowZeroLengthConnIDs bool) error {
 	return t.initErr
 }
 
-// WriteTo sends a packet on the underlying connection.
+// WriteTo sends a datagram on the underlying connection, bypassing PacketCodec.
 func (t *Transport) WriteTo(b []byte, addr net.Addr) (int, error) {
 	if err := t.init(false); err != nil {
 		return 0, err
 	}
-	return t.conn.WritePacket(b, addr, nil, 0, protocol.ECNUnsupported)
+	return t.rawConn.WritePacket(b, addr, nil, 0, protocol.ECNUnsupported)
+}
+
+// WritePacket sends a datagram on the underlying connection with the local source address
+// in info, bypassing PacketCodec.
+func (t *Transport) WritePacket(b []byte, addr net.Addr, info PacketInfo) (int, error) {
+	if err := t.init(false); err != nil {
+		return 0, err
+	}
+	return t.rawConn.WritePacket(b, addr, info.OOB(), 0, protocol.ECNUnsupported)
 }
 
 func (t *Transport) runSendQueue() {

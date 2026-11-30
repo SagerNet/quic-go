@@ -116,7 +116,9 @@ type oobConn struct {
 	remoteAddr     net.Addr
 	remoteAddrPort netip.AddrPort
 
-	readPos uint8
+	readPos              uint8
+	maxReceivePacketSize int
+	bufferPool           *packetBufferPool
 	// Packets received from the kernel, but not yet returned by ReadPacket().
 	messages []ipv4.Message
 	buffers  [batchSize]*PacketBuffer
@@ -140,7 +142,7 @@ type writeSockaddrEntry struct {
 
 var _ Conn = &oobConn{}
 
-func newConn(pc net.PacketConn, sysConn syscall.RawConn, supportsDF bool) (*oobConn, error) {
+func newConn(pc net.PacketConn, sysConn syscall.RawConn, supportsDF bool, maxReceivePacketSize int) (*oobConn, error) {
 	var needsPacketInfo bool
 	if udpAddr, ok := pc.LocalAddr().(*net.UDPAddr); ok && udpAddr.IP.IsUnspecified() {
 		needsPacketInfo = true
@@ -208,12 +210,14 @@ func newConn(pc net.PacketConn, sysConn syscall.RawConn, supportsDF bool) (*oobC
 	}
 	gso := isGSOEnabled(sysConn, false)
 	oobConn := &oobConn{
-		PacketConn: pc,
-		sysConn:    sysConn,
-		batchConn:  bc,
-		ipv4Socket: ipv4Socket,
-		messages:   msgs,
-		readPos:    batchSize,
+		PacketConn:           pc,
+		sysConn:              sysConn,
+		batchConn:            bc,
+		ipv4Socket:           ipv4Socket,
+		maxReceivePacketSize: maxReceivePacketSize,
+		bufferPool:           getPacketBufferPool(maxReceivePacketSize),
+		messages:             msgs,
+		readPos:              batchSize,
 		cap: Capabilities{
 			DF:  supportsDF,
 			GSO: gso,
@@ -232,7 +236,7 @@ func newConn(pc net.PacketConn, sysConn syscall.RawConn, supportsDF bool) (*oobC
 	return oobConn, nil
 }
 
-func newConnectedConn(c net.Conn, sysConn syscall.RawConn, supportsDF bool) (*oobConn, error) {
+func newConnectedConn(c net.Conn, sysConn syscall.RawConn, supportsDF bool, maxReceivePacketSize int) (*oobConn, error) {
 	// The kernel routes every send to the connected peer and fills in the local address,
 	// so packet info is never needed; only ECN reporting is enabled.
 	var ipv4Socket bool
@@ -277,14 +281,16 @@ func newConnectedConn(c net.Conn, sysConn syscall.RawConn, supportsDF bool) (*oo
 	}
 	gso := isGSOEnabled(sysConn, true)
 	oobConn := &oobConn{
-		PacketConn:     packetConn,
-		sysConn:        sysConn,
-		batchConn:      bc,
-		ipv4Socket:     ipv4Socket,
-		remoteAddr:     c.RemoteAddr(),
-		remoteAddrPort: normalizedAddrPort(c.RemoteAddr()),
-		messages:       msgs,
-		readPos:        batchSize,
+		PacketConn:           packetConn,
+		sysConn:              sysConn,
+		batchConn:            bc,
+		ipv4Socket:           ipv4Socket,
+		remoteAddr:           c.RemoteAddr(),
+		remoteAddrPort:       normalizedAddrPort(c.RemoteAddr()),
+		maxReceivePacketSize: maxReceivePacketSize,
+		bufferPool:           getPacketBufferPool(maxReceivePacketSize),
+		messages:             msgs,
+		readPos:              batchSize,
 		cap: Capabilities{
 			DF:  supportsDF,
 			GSO: gso,
@@ -319,8 +325,8 @@ func (c *oobConn) ReadPacket() (Packet, error) {
 		c.messages = c.messages[:batchSize]
 		// replace buffers data buffers up to the packet that has been consumed during the last ReadBatch call
 		for i := uint8(0); i < c.readPos; i++ {
-			buffer := GetPacketBuffer()
-			buffer.Data = buffer.Data[:protocol.MaxReceivePacketSize]
+			buffer := c.bufferPool.Get()
+			buffer.Data = buffer.Data[:c.maxReceivePacketSize]
 			c.buffers[i] = buffer
 			c.messages[i].Buffers[0] = c.buffers[i].Data
 		}

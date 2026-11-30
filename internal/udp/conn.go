@@ -18,7 +18,8 @@ type Capabilities struct {
 	// GSO (Generic Segmentation Offload) supported
 	GSO bool
 	// ECN (Explicit Congestion Notifications) supported
-	ECN bool
+	ECN            bool
+	PacketOverhead protocol.ByteCount
 }
 
 // Packet is a received UDP datagram.
@@ -76,12 +77,42 @@ func SetDesiredBufferSizes(c syscall.RawConn) {
 	_ = setSendBuffer(c)
 }
 
+type connectedPacketConn struct {
+	net.Conn
+}
+
+func (c *connectedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, err := c.Read(p)
+	if err != nil {
+		return n, nil, err
+	}
+	return n, c.RemoteAddr(), nil
+}
+
+func (c *connectedPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	return c.Write(p)
+}
+
+func WrapConnected(c net.Conn) net.PacketConn {
+	if c == nil {
+		return nil
+	}
+	if cc, ok := c.(*connectedPacketConn); ok {
+		return cc
+	}
+	return &connectedPacketConn{Conn: c}
+}
+
 // Wrap configures pc for UDP I/O.
 // If pc already implements Conn, it is returned unchanged.
-func Wrap(pc net.PacketConn, enableDF bool) (Conn, error) {
+func Wrap(pc net.PacketConn, enableDF bool, maxReceivePacketSize int) (Conn, error) {
+	maxReceivePacketSize = max(maxReceivePacketSize, protocol.MaxReceivePacketSize)
 	// Conn uses internal types, so only packages in this module (e.g. simnet) can implement it.
 	if c, ok := pc.(Conn); ok {
 		return c, nil
+	}
+	if cc, ok := pc.(*connectedPacketConn); ok {
+		return wrapConnected(cc.Conn, enableDF, maxReceivePacketSize)
 	}
 	var sysConn syscall.RawConn
 	syscallConn, isSyscallConn := pc.(syscall.Conn)
@@ -96,7 +127,12 @@ func Wrap(pc net.PacketConn, enableDF bool) (Conn, error) {
 		utils.DefaultLogger.Infof("PacketConn is not a syscall.Conn. Disabling optimizations possible on UDP connections.")
 		// Assume DF is set so that DPLPMTUD keeps working; the socket behind a
 		// non-syscall conn is expected to have been configured by its owner.
-		return &basicConn{PacketConn: pc, supportsDF: enableDF}, nil
+		return &basicConn{
+			PacketConn:           pc,
+			supportsDF:           enableDF,
+			maxReceivePacketSize: maxReceivePacketSize,
+			bufferPool:           getPacketBufferPool(maxReceivePacketSize),
+		}, nil
 	}
 	_ = setReceiveBuffer(sysConn)
 	_ = setSendBuffer(sysConn)
@@ -111,16 +147,20 @@ func Wrap(pc net.PacketConn, enableDF bool) (Conn, error) {
 			}
 		}
 	}
-	conn, err := newConn(pc, sysConn, supportsDF)
+	conn, err := newConn(pc, sysConn, supportsDF, maxReceivePacketSize)
 	if err != nil {
 		utils.DefaultLogger.Infof("Failed to enable receive optimizations on the socket: %s. Disabling optimizations possible on UDP connections.", err)
-		return &basicConn{PacketConn: pc, supportsDF: supportsDF}, nil
+		return &basicConn{
+			PacketConn:           pc,
+			supportsDF:           supportsDF,
+			maxReceivePacketSize: maxReceivePacketSize,
+			bufferPool:           getPacketBufferPool(maxReceivePacketSize),
+		}, nil
 	}
 	return conn, nil
 }
 
-// WrapConnected is the counterpart of Wrap for a connected packet-oriented net.Conn.
-func WrapConnected(c net.Conn) (Conn, error) {
+func wrapConnected(c net.Conn, enableDF bool, maxReceivePacketSize int) (Conn, error) {
 	var sysConn syscall.RawConn
 	syscallConn, isSyscallConn := c.(syscall.Conn)
 	if isSyscallConn {
@@ -134,22 +174,37 @@ func WrapConnected(c net.Conn) (Conn, error) {
 		utils.DefaultLogger.Infof("Conn is not a syscall.Conn. Disabling optimizations possible on UDP connections.")
 		// Assume DF is set so that DPLPMTUD keeps working; the socket behind a
 		// non-syscall conn is expected to have been configured by its owner.
-		return &basicConnectedConn{Conn: c, remoteAddr: c.RemoteAddr(), supportsDF: true}, nil
+		return &basicConnectedConn{
+			Conn:                 c,
+			remoteAddr:           c.RemoteAddr(),
+			supportsDF:           enableDF,
+			maxReceivePacketSize: maxReceivePacketSize,
+			bufferPool:           getPacketBufferPool(maxReceivePacketSize),
+		}, nil
 	}
 	_ = setReceiveBuffer(sysConn)
 	_ = setSendBuffer(sysConn)
-	supportsDF := true
-	if isDatagramSocket(sysConn) {
-		var err error
-		supportsDF, err = setDF(sysConn)
-		if err != nil {
-			return nil, err
+	supportsDF := false
+	if enableDF {
+		supportsDF = true
+		if isDatagramSocket(sysConn) {
+			var err error
+			supportsDF, err = setDF(sysConn)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
-	conn, err := newConnectedConn(c, sysConn, supportsDF)
+	conn, err := newConnectedConn(c, sysConn, supportsDF, maxReceivePacketSize)
 	if err != nil {
 		utils.DefaultLogger.Infof("Failed to enable receive optimizations on the socket: %s. Disabling optimizations possible on UDP connections.", err)
-		return &basicConnectedConn{Conn: c, remoteAddr: c.RemoteAddr(), supportsDF: supportsDF}, nil
+		return &basicConnectedConn{
+			Conn:                 c,
+			remoteAddr:           c.RemoteAddr(),
+			supportsDF:           supportsDF,
+			maxReceivePacketSize: maxReceivePacketSize,
+			bufferPool:           getPacketBufferPool(maxReceivePacketSize),
+		}, nil
 	}
 	return conn, nil
 }
@@ -161,16 +216,16 @@ func WrapConnected(c net.Conn) (Conn, error) {
 // * when the OS doesn't support OOB.
 type basicConn struct {
 	net.PacketConn
-	supportsDF bool
+	supportsDF           bool
+	maxReceivePacketSize int
+	bufferPool           *packetBufferPool
 }
 
 var _ Conn = &basicConn{}
 
 func (c *basicConn) ReadPacket() (Packet, error) {
-	buffer := GetPacketBuffer()
-	// The packet size should not exceed protocol.MaxReceivePacketSize bytes.
-	// Larger packets are truncated and will fail decryption.
-	buffer.Data = buffer.Data[:protocol.MaxReceivePacketSize]
+	buffer := c.bufferPool.Get()
+	buffer.Data = buffer.Data[:c.maxReceivePacketSize]
 	n, addr, err := c.ReadFrom(buffer.Data)
 	if err != nil {
 		buffer.Release()
@@ -200,17 +255,17 @@ func (c *basicConn) Capabilities() Capabilities { return Capabilities{DF: c.supp
 // accessible. The remote address is fixed, so packets go through net.Conn's Read and Write.
 type basicConnectedConn struct {
 	net.Conn
-	remoteAddr net.Addr
-	supportsDF bool
+	remoteAddr           net.Addr
+	supportsDF           bool
+	maxReceivePacketSize int
+	bufferPool           *packetBufferPool
 }
 
 var _ Conn = &basicConnectedConn{}
 
 func (c *basicConnectedConn) ReadPacket() (Packet, error) {
-	buffer := GetPacketBuffer()
-	// The packet size should not exceed protocol.MaxReceivePacketSize bytes.
-	// Larger packets are truncated and will fail decryption.
-	buffer.Data = buffer.Data[:protocol.MaxReceivePacketSize]
+	buffer := c.bufferPool.Get()
+	buffer.Data = buffer.Data[:c.maxReceivePacketSize]
 	n, err := c.Read(buffer.Data)
 	if err != nil {
 		buffer.Release()
